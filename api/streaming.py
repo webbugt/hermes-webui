@@ -13373,17 +13373,36 @@ def _last_resort_sync_from_core(session, stream_id, agent_lock):
 
 
 def _session_db_is_open(session_db) -> bool:
-    """True when *session_db* still has a live sqlite connection.
+    """True when *session_db* still holds a live store.
 
-    SessionDB.close() sets ``_conn = None``. Subagents capture the parent's
-    SessionDB object by reference at spawn time (delegate_tool), so closing
-    that object mid-parent-turn makes every subsequent child
-    ``append_message`` fail with
+    Three handle kinds reach here:
+
+    - Legacy ``SessionDB``: ``close()`` sets ``_conn = None``.
+    - Core ``hermes_state.SessionDB`` facade: ``close()`` sets ``_closed = True``
+      and it reopens its store on the next use, so ``_closed`` is the signal.
+      It hides ``_conn``.
+    - ``persistence_assembly.Persistence`` (the core handle an agent holds as
+      ``agent.persistence``): it does not forward ``_conn`` or ``_closed``. Once
+      closed, any forwarded attribute raises ``RuntimeError("persistence handle
+      used after close")``, so ``ready()`` is the open probe.
+
+    Subagents capture the parent's SessionDB object by reference at spawn time
+    (delegate_tool), so closing that object mid-parent-turn makes every
+    subsequent child ``append_message`` fail with
     ``'NoneType' object has no attribute 'execute'``.
     """
     if session_db is None:
         return False
-    return getattr(session_db, "_conn", None) is not None
+    if hasattr(session_db, "_conn"):
+        return session_db._conn is not None
+    closed = getattr(session_db, "_closed", None)
+    if isinstance(closed, bool):
+        return not closed
+    try:
+        session_db.ready()
+    except Exception:
+        return False
+    return True
 
 
 def _adopt_session_db_for_cached_agent(agent, new_session_db):
@@ -13427,6 +13446,11 @@ def _adopt_session_db_for_cached_agent(agent, new_session_db):
                 "Failed to close previous session_db handle in adopt helper",
                 exc_info=True,
             )
+    # The agent also holds its core storage handle as ``persistence``. Never leave
+    # it pointing at the handle just closed, or the next turn writes through a
+    # dead store ("persistence handle used after close").
+    if existing is not None and getattr(agent, "persistence", None) is existing:
+        agent.persistence = None
     agent._session_db = new_session_db
     return new_session_db
 
